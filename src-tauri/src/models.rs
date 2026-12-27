@@ -133,6 +133,48 @@ pub async fn download_model(app: AppHandle, file: String) -> Result<(), String> 
     res
 }
 
+/// A broken GPU driver can crash the whole app while the model loads. Each attempt is noted in a
+/// file that is removed afterwards; after two attempts that never finished, use the CPU until
+/// the next app version.
+struct GpuAttempt {
+    note: PathBuf,
+    allowed: bool,
+}
+
+impl GpuAttempt {
+    fn begin(app: &AppHandle) -> Result<Self, String> {
+        let note = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| e.to_string())?
+            .join("gpu-attempt.txt");
+        if !cfg!(windows) {
+            return Ok(Self { note, allowed: true });
+        }
+        let version = app.package_info().version.to_string();
+        let failed = std::fs::read_to_string(&note)
+            .ok()
+            .and_then(|s| {
+                let (v, n) = s.trim().split_once(' ')?;
+                (v == version).then(|| n.parse::<u32>().ok())?
+            })
+            .unwrap_or(0);
+        let allowed = failed < 2;
+        if allowed {
+            let _ = std::fs::write(&note, format!("{version} {}", failed + 1));
+        } else {
+            log::warn!("the GPU failed twice while loading the model; using the CPU");
+        }
+        Ok(Self { note, allowed })
+    }
+
+    fn survived(&self) {
+        if self.allowed {
+            let _ = std::fs::remove_file(&self.note);
+        }
+    }
+}
+
 /// Returns the shared transcriber, loading the configured model on first use (takes seconds).
 pub fn transcriber(app: &AppHandle) -> Result<Arc<bicara_stt::LiveTranscriber>, String> {
     let state = app.state::<AppState>();
@@ -183,12 +225,15 @@ pub fn transcriber(app: &AppHandle) -> Result<Arc<bicara_stt::LiveTranscriber>, 
             if lang == "en" { "Terms" } else { "Istilah" }
         );
     }
-    log::info!("loading whisper model {model} (lang={lang})");
+    let gpu = GpuAttempt::begin(app)?;
+    opts.use_gpu = gpu.allowed;
+    log::info!("loading whisper model {model} (lang={lang}, gpu={})", gpu.allowed);
     let handle = app.clone();
-    let t = bicara_stt::LiveTranscriber::new(&path.to_string_lossy(), opts, move |u| {
+    let loaded = bicara_stt::LiveTranscriber::new(&path.to_string_lossy(), opts, move |u| {
         crate::assist::on_utterance(&handle, u);
-    })
-    .map_err(|e| e.to_string())?;
+    });
+    gpu.survived(); // an ordinary error, such as a damaged model file, is not a crash
+    let t = loaded.map_err(|e| e.to_string())?;
     log::info!("whisper model loaded");
     let t = Arc::new(t);
     *slot = Some((model, vocab, t.clone()));

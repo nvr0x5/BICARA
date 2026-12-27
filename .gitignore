@@ -38,3 +38,6 @@ __pycache__/
 # Local tool caches
 .impeccable/
 .playwright-mcp/
+
+# Copied in by CI, see .github/actions/windows-whisper
+src-tauri/vulkan-1.dll

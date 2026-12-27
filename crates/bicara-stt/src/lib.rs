@@ -20,6 +20,12 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 
 pub const SAMPLE_RATE: u32 = 16_000;
 
+/// Sends whisper.cpp's own messages (which GPU it found, for example) to the app log.
+pub fn log_engine_messages() {
+    #[cfg(windows)]
+    whisper_rs::install_logging_hooks();
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SttError {
     #[error("model whisper tidak bisa dimuat: {0}")]
@@ -33,6 +39,8 @@ pub struct SttOptions {
     /// Custom vocabulary / style hint fed to whisper as the initial prompt.
     pub initial_prompt: String,
     pub threads: i32,
+    /// Use the GPU when whisper was built with a GPU backend and finds one.
+    pub use_gpu: bool,
 }
 
 impl Default for SttOptions {
@@ -46,6 +54,7 @@ impl Default for SttOptions {
                 .map(|n| n.get() as i32)
                 .unwrap_or(4)
                 .min(8),
+            use_gpu: true,
         }
     }
 }
@@ -82,6 +91,8 @@ pub struct LiveTranscriber {
     tx: Option<Sender<Job>>,
     /// Final segments waiting for the worker; partials are only sent/run when this is 0.
     queued: Arc<AtomicUsize>,
+    /// Final segments not finished yet: waiting or being transcribed.
+    pending: Arc<AtomicUsize>,
     /// A partial job is queued or running (at most one at a time).
     partial_busy: Arc<std::sync::atomic::AtomicBool>,
     /// Wall-clock ms of the last transcription; on slow CPUs live text is skipped.
@@ -119,11 +130,20 @@ impl LiveTranscriber {
     ) -> Result<Self, SttError> {
         let mut cparams = WhisperContextParameters::default();
         cparams.flash_attn = true;
+        if !opts.use_gpu {
+            cparams.use_gpu(false);
+        }
         let ctx = WhisperContext::new_with_params(model_path, cparams)
             .map_err(|e| SttError::Model(e.to_string()))?;
         let (tx, rx) = channel::<Job>();
         let queued = Arc::new(AtomicUsize::new(0));
         let q = queued.clone();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let pd = pending.clone();
+        // On Windows the GPU driver compiles whisper's shaders on first use (seconds), and a bad
+        // driver fails there. Do that now, before the first spoken line needs it.
+        let warm_up = cfg!(windows) && opts.use_gpu;
+        let (ready_tx, ready_rx) = channel::<Result<(), String>>();
         let partial_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pb = partial_busy.clone();
         let last_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -136,10 +156,25 @@ impl LiveTranscriber {
                     Ok(s) => s,
                     Err(e) => {
                         log::error!("[bicara-stt] create_state: {e}");
+                        let _ = ready_tx.send(Err(e.to_string()));
                         return;
                     }
                 };
+                if warm_up {
+                    let t0 = std::time::Instant::now();
+                    let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+                    p.set_language(Some("en"));
+                    p.set_n_threads(opts.threads);
+                    p.set_print_progress(false);
+                    if let Err(e) = state.full(p, &vec![0.0; SAMPLE_RATE as usize * 2]) {
+                        log::warn!("[bicara-stt] warm-up: {e}");
+                    }
+                    log::info!("[bicara-stt] warm-up took {} ms", t0.elapsed().as_millis());
+                }
+                let _ = ready_tx.send(Ok(()));
                 while let Ok(job) = rx.recv() {
+                    // Dropped at the end of this job, after its text has been delivered.
+                    let _done = (!job.partial).then(|| Pending(pd.clone()));
                     if !job.partial {
                         q.fetch_sub(1, Ordering::SeqCst);
                     } else if q.load(Ordering::SeqCst) > 0 {
@@ -209,13 +244,30 @@ impl LiveTranscriber {
                 }
             })
             .map_err(|e| SttError::Model(e.to_string()))?;
+        ready_rx
+            .recv()
+            .unwrap_or_else(|_| Err("speech worker stopped".into()))
+            .map_err(SttError::Model)?;
         Ok(Self {
             tx: Some(tx),
             queued,
+            pending,
             partial_busy,
             last_ms,
             worker: Some(worker),
         })
+    }
+
+    /// Waits until every finished utterance has been transcribed. Returns false on timeout.
+    pub fn wait_idle(&self, timeout: std::time::Duration) -> bool {
+        let end = std::time::Instant::now() + timeout;
+        while self.pending.load(Ordering::SeqCst) > 0 {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        true
     }
 
     /// Creates a feeder for one audio stream. Call [`StreamFeeder::push`] from a normal thread
@@ -227,6 +279,7 @@ impl LiveTranscriber {
             segmenter: Segmenter::new(),
             tx: self.tx.clone().expect("transcriber running"),
             queued: self.queued.clone(),
+            pending: self.pending.clone(),
             partial_busy: self.partial_busy.clone(),
             last_ms: self.last_ms.clone(),
             buf: Vec::with_capacity(8192),
@@ -245,12 +298,22 @@ impl Drop for LiveTranscriber {
     }
 }
 
+/// Counts one final utterance as finished when dropped.
+struct Pending(Arc<AtomicUsize>);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct StreamFeeder {
     source: String,
     resampler: Option<Resampler>,
     segmenter: Segmenter,
     tx: Sender<Job>,
     queued: Arc<AtomicUsize>,
+    pending: Arc<AtomicUsize>,
     partial_busy: Arc<std::sync::atomic::AtomicBool>,
     last_ms: Arc<std::sync::atomic::AtomicU64>,
     buf: Vec<f32>,
@@ -269,11 +332,15 @@ impl StreamFeeder {
     fn send_final(&mut self, seg: SpeechSegment) {
         self.last_partial = 0;
         self.queued.fetch_add(1, Ordering::SeqCst);
-        let _ = self.tx.send(Job {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        let job = Job {
             source: self.source.clone(),
             seg,
             partial: false,
-        });
+        };
+        if self.tx.send(job).is_err() {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     pub fn push(&mut self, samples: &[f32], rate: u32) {

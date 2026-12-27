@@ -12,7 +12,11 @@ serde = { version = "1", features = ["derive"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.16", features = ["metal"] }
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+# Vulkan runs on NVIDIA, AMD and Intel GPUs; without one whisper falls back to the CPU.
+[target.'cfg(windows)'.dependencies]
+whisper-rs = { version = "0.16", features = ["vulkan", "log_backend"] }
+
+[target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
 whisper-rs = { version = "0.16" }
 
 [dev-dependencies]

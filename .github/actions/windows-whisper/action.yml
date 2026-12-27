@@ -1,0 +1,52 @@
+name: Windows whisper.cpp toolchain
+description: Vulkan SDK, optimized compiler flags and the Vulkan loader that ships with the app
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      env:
+        VERSION: 1.4.370.0
+        SDK_SHA256: 05b984f7279c82b5e4cee9db326ade1f759230fa07a37f5f1f486f158f3a4102
+        RT_SHA256: c6da9e9a9cd77302e93fa4d1c5e1bbe7587abad80108d5dbebebe0d9ee9dd82f
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $base = "https://sdk.lunarg.com/sdk/download/$env:VERSION/windows"
+        function Get-Checked($name, $sha) {
+          $file = Join-Path $env:RUNNER_TEMP $name
+          curl.exe -sSfL --retry 3 -o $file "$base/$name"
+          if ($LASTEXITCODE) { throw "Download failed: $name" }
+          if ((Get-FileHash $file).Hash -ne $sha) { throw "Wrong checksum: $name" }
+          $file
+        }
+        $sdk = Get-Checked "vulkansdk-windows-X64-$env:VERSION.exe" $env:SDK_SHA256
+        $root = "C:\VulkanSDK\$env:VERSION"
+        Start-Process $sdk -Wait -ArgumentList '--root', $root, '--accept-licenses', '--default-answer', '--confirm-command', 'install'
+        if (-not (Test-Path "$root\Lib\vulkan-1.lib")) { throw 'Vulkan SDK was not installed' }
+
+        # Ship the Vulkan loader next to BICARA.exe: PCs without a GPU driver don't have it, and
+        # the app would not even start there.
+        $zip = Get-Checked "VulkanRT-X64-$env:VERSION-Components.zip" $env:RT_SHA256
+        Expand-Archive $zip "$env:RUNNER_TEMP\vulkan-rt"
+        $dll = Get-ChildItem "$env:RUNNER_TEMP\vulkan-rt" -Recurse -Filter vulkan-1.dll | Where-Object FullName -match 'x64' | Select-Object -First 1
+        if (-not $dll) { throw 'vulkan-1.dll not found' }
+        Copy-Item $dll.FullName src-tauri\vulkan-1.dll
+
+        @(
+          "VULKAN_SDK=$root"
+          # whisper-rs generates bindings with bindgen, which needs libclang.
+          'LIBCLANG_PATH=C:\Program Files\LLVM\bin'
+          # Short paths: the Vulkan shader build nests deeper than Windows' 260 characters.
+          'CARGO_TARGET_DIR=C:\t'
+          # A common CPU baseline (AVX2, Intel 2013+/all Ryzen), not the CI machine's own CPU:
+          # GGML_NATIVE would use e.g. AVX-512 and crash on most PCs.
+          'GGML_NATIVE=OFF'
+          'GGML_AVX=ON'
+          'GGML_AVX2=ON'
+          'GGML_FMA=ON'
+          'GGML_F16C=ON'
+          # The cmake crate replaces these variables on MSVC and drops /O2, which leaves
+          # whisper.cpp unoptimized: a 2 s sentence took 2 minutes.
+          'CMAKE_C_FLAGS_RELEASE=/MD /O2 /Ob2 /DNDEBUG'
+          'CMAKE_CXX_FLAGS_RELEASE=/MD /O2 /Ob2 /DNDEBUG /EHsc /utf-8'
+        ) | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+        "$root\Bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8

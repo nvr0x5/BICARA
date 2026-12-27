@@ -61,6 +61,7 @@ pub fn run() {
                 std::env::consts::OS,
                 std::env::consts::ARCH
             );
+            bicara_stt::log_engine_messages();
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             let store = store::Store::open(&data_dir.join("bicara.db"))

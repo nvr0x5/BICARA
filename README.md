@@ -87,7 +87,9 @@ responsibility, including respecting the rules of interviews and exams.
 ## Build from source
 
 Requirements: Rust (stable), Node 20+ and pnpm, CMake; on macOS Xcode command-line tools; on
-Windows the MSVC build tools and LLVM.
+Windows the MSVC build tools, LLVM and the Vulkan SDK. On Windows also set the `CMAKE_*_FLAGS_RELEASE`
+variables from [`windows-whisper`](.github/actions/windows-whisper/action.yml): without them whisper.cpp
+is built without optimizations and transcription takes minutes.
 
 ```bash
 pnpm install

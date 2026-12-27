@@ -187,8 +187,11 @@ pub fn start_meeting(
 pub fn end_meeting(app: AppHandle) -> Result<Option<i64>, String> {
     let state = app.state::<AppState>();
     let _ = crate::capture::stop_capture(app.state());
-    // Give the speech model a moment to finish the last utterance(s).
-    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // Let the speech model finish the last utterances, or the notulen would miss them.
+    let stt = state.stt.lock().unwrap().as_ref().map(|(_, _, t)| t.clone());
+    if stt.is_some_and(|t| !t.wait_idle(std::time::Duration::from_secs(60))) {
+        log::warn!("transcription still behind after 60 s; the notulen may miss the last lines");
+    }
     let Some(mid) = state.current_meeting.lock().unwrap().take() else {
         return Ok(None);
     };
