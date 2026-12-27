@@ -5,27 +5,29 @@ runs:
   steps:
     - shell: pwsh
       env:
-        VERSION: 1.4.370.0
-        SDK_SHA256: 05b984f7279c82b5e4cee9db326ade1f759230fa07a37f5f1f486f158f3a4102
+        # Same SDK as llama.cpp's Windows releases of whisper.cpp 1.8.3's time. Newer ones (1.4.370)
+        # reject its shaders: "RoundingModeRTE execution mode must not be specified multiple times".
+        SDK_VERSION: 1.4.313.2
+        SDK_SHA256: 34a921d951858274ca8e470e9d0a3b7624db41216b3908ccea9f73c8a1b7500e
+        RT_VERSION: 1.4.370.0
         RT_SHA256: c6da9e9a9cd77302e93fa4d1c5e1bbe7587abad80108d5dbebebe0d9ee9dd82f
       run: |
         $ErrorActionPreference = 'Stop'
-        $base = "https://sdk.lunarg.com/sdk/download/$env:VERSION/windows"
-        function Get-Checked($name, $sha) {
+        function Get-Checked($version, $name, $sha) {
           $file = Join-Path $env:RUNNER_TEMP $name
-          curl.exe -sSfL --retry 3 -o $file "$base/$name"
+          curl.exe -sSfL --retry 3 -o $file "https://sdk.lunarg.com/sdk/download/$version/windows/$name"
           if ($LASTEXITCODE) { throw "Download failed: $name" }
           if ((Get-FileHash $file).Hash -ne $sha) { throw "Wrong checksum: $name" }
           $file
         }
-        $sdk = Get-Checked "vulkansdk-windows-X64-$env:VERSION.exe" $env:SDK_SHA256
-        $root = "C:\VulkanSDK\$env:VERSION"
+        $sdk = Get-Checked $env:SDK_VERSION "vulkansdk-windows-X64-$env:SDK_VERSION.exe" $env:SDK_SHA256
+        $root = "C:\VulkanSDK\$env:SDK_VERSION"
         Start-Process $sdk -Wait -ArgumentList '--root', $root, '--accept-licenses', '--default-answer', '--confirm-command', 'install'
         if (-not (Test-Path "$root\Lib\vulkan-1.lib")) { throw 'Vulkan SDK was not installed' }
 
         # Ship the Vulkan loader next to BICARA.exe: PCs without a GPU driver don't have it, and
         # the app would not even start there.
-        $zip = Get-Checked "VulkanRT-X64-$env:VERSION-Components.zip" $env:RT_SHA256
+        $zip = Get-Checked $env:RT_VERSION "VulkanRT-X64-$env:RT_VERSION-Components.zip" $env:RT_SHA256
         Expand-Archive $zip "$env:RUNNER_TEMP\vulkan-rt"
         $dll = Get-ChildItem "$env:RUNNER_TEMP\vulkan-rt" -Recurse -Filter vulkan-1.dll | Where-Object FullName -match 'x64' | Select-Object -First 1
         if (-not $dll) { throw 'vulkan-1.dll not found' }
